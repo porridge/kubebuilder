@@ -74,6 +74,8 @@ kubebuilder edit --plugins=helm/v2-alpha \
   --output-dir=helm-charts
 ```
 
+**Note**: The `--input-dir` flag sets the base directory for resolving relative paths.
+
 ## Chart Structure
 
 The plugin creates a chart layout that matches your `config/`:
@@ -353,9 +355,10 @@ The Makefile targets use sensible defaults extracted from your project configura
 
 | Flag                | Description                                                                 |
 |---------------------|-----------------------------------------------------------------------------|
-| **--manifests**     | Path to YAML file containing Kubernetes manifests (default: `dist/install.yaml`) |
-| **--output-dir** string | Output directory for chart (default: `dist`)                                |
-| **--force**         | Regenerates preserved files except `Chart.yaml` (`values.yaml`, `NOTES.txt`, `_helpers.tpl`, `.helmignore`, `test-chart.yml`) |
+| **--input-dir**     | Base directory for resolving relative paths and running make commands. Defaults to current directory. Note: The `PROJECT` file is loaded from the current working directory by the CLI framework. |
+| **--manifests**     | Path to YAML file containing Kubernetes manifests from kustomize output. Default: `dist/install.yaml`. If not absolute, resolved relative to `--input-dir`. |
+| **--output-dir**    | Output directory for the generated Helm chart. Default: `dist`. If not absolute, resolved relative to `--input-dir`. |
+| **--force**         | If true, regenerates all preserved files except `Chart.yaml` (includes `values.yaml`, `NOTES.txt`, `_helpers.tpl`, `.helmignore`, `test-chart.yml`). |
 
 <aside class="note" role="note">
 <p class="note-title"> Examples </p>

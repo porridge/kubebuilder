@@ -31,6 +31,14 @@ import (
 	"sigs.k8s.io/kubebuilder/v4/pkg/plugin"
 )
 
+const testProjectContent = `domain: example.com
+layout:
+- go.kubebuilder.io/v4
+projectName: test-project
+repo: example.com/test-project
+version: "3"
+`
+
 var _ = Describe("editSubcommand", func() {
 	var (
 		editCmd *editSubcommand
@@ -45,14 +53,7 @@ var _ = Describe("editSubcommand", func() {
 		store := yaml.New(fs)
 
 		// Create a basic PROJECT file
-		projectContent := `domain: example.com
-layout:
-- go.kubebuilder.io/v4
-projectName: test-project
-repo: example.com/test-project
-version: "3"
-`
-		err := afero.WriteFile(memFs, "PROJECT", []byte(projectContent), 0o644)
+		err := afero.WriteFile(memFs, "PROJECT", []byte(testProjectContent), 0o644)
 		Expect(err).NotTo(HaveOccurred())
 
 		err = store.LoadFrom("PROJECT")
@@ -84,6 +85,10 @@ version: "3"
 			editCmd.BindFlags(flagSet)
 
 			// Check that flags were added
+			inputDirFlag := flagSet.Lookup("input-dir")
+			Expect(inputDirFlag).NotTo(BeNil())
+			Expect(inputDirFlag.DefValue).To(Equal(""))
+
 			manifestsFlag := flagSet.Lookup("manifests")
 			Expect(manifestsFlag).NotTo(BeNil())
 			Expect(manifestsFlag.DefValue).To(Equal(DefaultManifestsFile))
@@ -94,6 +99,175 @@ version: "3"
 
 			forceFlag := flagSet.Lookup("force")
 			Expect(forceFlag).NotTo(BeNil())
+		})
+	})
+
+	Context("Path Resolution", func() {
+		var tmpProjectDir string
+		var originalWd string
+
+		BeforeEach(func() {
+			var err error
+			// Save original working directory
+			originalWd, err = os.Getwd()
+			Expect(err).NotTo(HaveOccurred())
+
+			// Create a temporary project directory
+			tmpProjectDir, err = os.MkdirTemp("", "helm-path-test-*")
+			Expect(err).NotTo(HaveOccurred())
+
+			// Create a basic PROJECT file in the temp directory
+			err = os.WriteFile(filepath.Join(tmpProjectDir, "PROJECT"), []byte(testProjectContent), 0o644)
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		AfterEach(func() {
+			// Restore original working directory
+			if originalWd != "" {
+				_ = os.Chdir(originalWd)
+			}
+			// Clean up temp directory
+			if tmpProjectDir != "" {
+				_ = os.RemoveAll(tmpProjectDir)
+			}
+		})
+
+		It("should scaffold chart to correct location when using input-dir from different CWD", func() {
+			// This test verifies the full Scaffold behavior: running the command from
+			// a different directory than the project directory should still create
+			// the chart in the correct location relative to the project directory.
+
+			// Create a different working directory (simulating running from outside the project)
+			differentDir, err := os.MkdirTemp("", "helm-different-cwd-*")
+			Expect(err).NotTo(HaveOccurred())
+			defer func() {
+				_ = os.RemoveAll(differentDir)
+			}()
+
+			// Change to the different directory
+			err = os.Chdir(differentDir)
+			Expect(err).NotTo(HaveOccurred())
+
+			// Create necessary directory structure in the project directory
+			err = os.MkdirAll(filepath.Join(tmpProjectDir, "custom-manifests"), 0o755)
+			Expect(err).NotTo(HaveOccurred())
+
+			// Create a minimal manifests file
+			manifestsContent := `---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: test-project-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: controller-manager
+  namespace: test-project-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      control-plane: controller-manager
+  template:
+    metadata:
+      labels:
+        control-plane: controller-manager
+    spec:
+      containers:
+      - name: manager
+        image: controller:latest
+        command:
+        - /manager
+        args:
+        - --leader-elect
+`
+			manifestsPath := filepath.Join(tmpProjectDir, "custom-manifests", "install.yaml")
+			err = os.WriteFile(manifestsPath, []byte(manifestsContent), 0o644)
+			Expect(err).NotTo(HaveOccurred())
+
+			// Set up the command with inputDir pointing to the project directory
+			// and relative paths for manifests and output
+			editCmd.inputDir = tmpProjectDir
+			editCmd.manifestsFile = "custom-manifests/install.yaml" // relative path
+			editCmd.outputDir = "custom-output"                     // relative path
+
+			// Create a real filesystem for this test
+			realFs := machinery.Filesystem{FS: afero.NewOsFs()}
+			err = editCmd.InjectConfig(cfg)
+			Expect(err).NotTo(HaveOccurred())
+
+			// Run Scaffold - this should create files in tmpProjectDir, not differentDir
+			err = editCmd.Scaffold(realFs)
+			Expect(err).NotTo(HaveOccurred())
+
+			// Verify chart was created in the project directory, not the current working directory
+			chartPath := filepath.Join(tmpProjectDir, "custom-output", "chart")
+			_, err = os.Stat(chartPath)
+			Expect(err).NotTo(HaveOccurred(), "Chart directory should exist in project directory")
+
+			// Verify chart was NOT created in the current working directory
+			wrongChartPath := filepath.Join(differentDir, "custom-output", "chart")
+			_, err = os.Stat(wrongChartPath)
+			Expect(err).To(HaveOccurred(), "Chart should NOT be created in current working directory")
+
+			// Verify key chart files exist in the correct location
+			chartYamlPath := filepath.Join(chartPath, "Chart.yaml")
+			_, err = os.Stat(chartYamlPath)
+			Expect(err).NotTo(HaveOccurred(), "Chart.yaml should exist")
+
+			valuesYamlPath := filepath.Join(chartPath, "values.yaml")
+			_, err = os.Stat(valuesYamlPath)
+			Expect(err).NotTo(HaveOccurred(), "values.yaml should exist")
+
+			templatesPath := filepath.Join(chartPath, "templates")
+			_, err = os.Stat(templatesPath)
+			Expect(err).NotTo(HaveOccurred(), "templates directory should exist")
+
+			// Verify the inputDir is correctly set to the project directory
+			// This ensures Makefile modifications and other operations happen in the right place
+			Expect(editCmd.inputDir).To(Equal(tmpProjectDir))
+		})
+
+		It("should return error when input-dir does not exist", func() {
+			// Set input directory to a non-existent path
+			editCmd.inputDir = "/non/existent/path"
+
+			// Create a real filesystem for this test
+			realFs := machinery.Filesystem{FS: afero.NewOsFs()}
+			err := editCmd.InjectConfig(cfg)
+			Expect(err).NotTo(HaveOccurred())
+
+			// Scaffold should fail with clear error message
+			err = editCmd.Scaffold(realFs)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("input directory does not exist"))
+			Expect(err.Error()).To(ContainSubstring("/non/existent/path"))
+		})
+
+		It("should return error when input-dir is a file not a directory", func() {
+			// Create a temporary file
+			tmpFile, err := os.CreateTemp("", "not-a-dir-*.txt")
+			Expect(err).NotTo(HaveOccurred())
+			tmpFilePath := tmpFile.Name()
+			_ = tmpFile.Close()
+			defer func() {
+				_ = os.Remove(tmpFilePath)
+			}()
+
+			// Set input directory to a file path
+			editCmd.inputDir = tmpFilePath
+
+			// Create a real filesystem for this test
+			realFs := machinery.Filesystem{FS: afero.NewOsFs()}
+			err = editCmd.InjectConfig(cfg)
+			Expect(err).NotTo(HaveOccurred())
+
+			// Scaffold should fail with clear error message
+			err = editCmd.Scaffold(realFs)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("input directory path is not a directory"))
+			Expect(err.Error()).To(ContainSubstring(tmpFilePath))
 		})
 	})
 
@@ -143,14 +317,7 @@ version: "3"
 			freshFs := machinery.Filesystem{FS: memFs}
 			store := yaml.New(freshFs)
 
-			projectContent := `domain: example.com
-layout:
-- go.kubebuilder.io/v4
-projectName: test-project
-repo: example.com/test-project
-version: "3"
-`
-			err := afero.WriteFile(memFs, "PROJECT", []byte(projectContent), 0o644)
+			err := afero.WriteFile(memFs, "PROJECT", []byte(testProjectContent), 0o644)
 			Expect(err).NotTo(HaveOccurred())
 
 			err = store.LoadFrom("PROJECT")
@@ -280,6 +447,7 @@ jobs:
 			err = os.Chdir(tmpDir)
 			Expect(err).NotTo(HaveOccurred())
 
+			editCmd.inputDir = tmpDir
 			editCmd.outputDir = DefaultOutputDir
 		})
 
